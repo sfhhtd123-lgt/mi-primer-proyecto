@@ -20,7 +20,7 @@ $productos = $stmt->fetchAll();
 <body class="bg-light">
     <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
         <div class="container">
-            <a class="navbar-brand" href="index.php"><i class="bi bi-shop"></i> Sistema de Tienda</a>
+            <a class="navbar-brand" href="index.php"><i class="bi bi-shop"></i> Tienda todo en uno</a>
             <div class="navbar-nav ms-auto align-items-center">
                 <a class="nav-link active" href="index.php">Catálogo</a>
                 <a class="nav-link" href="cotizador.php">Cotizador</a>
