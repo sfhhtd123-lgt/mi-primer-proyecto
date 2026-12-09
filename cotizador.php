@@ -1,64 +1,87 @@
 <?php
-ini_set('display_errors', 1);
-error_reporting(E_ALL);
-
-session_start();
-if (!isset($_SESSION['id_usuario'])) {
-    header('Location: login.php');
-    exit;
-}
+require_once 'includes/seguridad.php';
+exigir_login();
 require_once 'config/conexion.php';
 
 $mensaje = '';
 $error = '';
 $id_cotizacion = null;
 
-$stmt_prod = $pdo->query("SELECT p.id_producto, p.codigo, p.nombre, p.precio, p.stock, c.nombre AS categoria 
-                          FROM productos p 
-                          LEFT JOIN categorias c ON p.id_categoria = c.id_categoria 
-                          WHERE p.activo = 1 
-                          ORDER BY p.nombre ASC");
-$productos = $stmt_prod->fetchAll();
+$productos = [];
+$clientes = [];
+
+try {
+    $stmt_prod = $pdo->query("SELECT p.id_producto, p.codigo, p.nombre, p.precio, p.stock, p.stock_minimo, c.nombre AS categoria
+                              FROM productos p
+                              LEFT JOIN categorias c ON p.id_categoria = c.id_categoria
+                              WHERE p.activo = 1
+                              ORDER BY p.nombre ASC");
+    $productos = $stmt_prod->fetchAll();
+
+    $stmt_cli = $pdo->query("SELECT id_contacto, nombre, telefono
+                             FROM contactos
+                             WHERE tipo = 'cliente' AND activo = 1
+                             ORDER BY nombre ASC");
+    $clientes = $stmt_cli->fetchAll();
+} catch (Throwable $e) {
+    $error = 'No se pudieron cargar los datos iniciales del cotizador.';
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion'])) {
+    verificar_csrf();
+
+    $id_contacto = (int)($_POST['id_contacto'] ?? 0);
     $cliente = trim($_POST['cliente'] ?? '');
     $productos_seleccionados = $_POST['productos'] ?? [];
 
-    if (empty($cliente)) {
-        $error = "El nombre del cliente es obligatorio.";
-    } elseif (empty($productos_seleccionados)) {
-        $error = "Debe agregar al menos un producto con cantidad mayor a cero.";
+    // Si eligió un cliente del catálogo y no escribió nombre manual, tomar el nombre del contacto
+    if ($cliente === '' && $id_contacto > 0) {
+        foreach ($clientes as $cli) {
+            if ((int)$cli['id_contacto'] === $id_contacto) {
+                $cliente = (string)$cli['nombre'];
+                break;
+            }
+        }
+    }
+
+    if ($cliente === '') {
+        $error = 'El nombre del cliente es obligatorio (o selecciona un cliente registrado).';
+    } elseif (!is_array($productos_seleccionados) || empty($productos_seleccionados)) {
+        $error = 'Debe agregar al menos un producto con cantidad mayor a cero.';
     } else {
         try {
             $pdo->beginTransaction();
 
-            $subtotal_acumulado = 0;
+            $subtotal_acumulado = 0.0;
+            $unidades_totales = 0;
             $items_a_insertar = [];
 
             foreach ($productos_seleccionados as $id_prod => $cantidad) {
-                $id_prod = intval($id_prod);
-                $cantidad = intval($cantidad);
+                $id_prod = (int)$id_prod;
+                $cantidad = (int)$cantidad;
 
                 if ($cantidad > 0) {
-                    $stmt_p = $pdo->prepare("SELECT nombre, precio, stock FROM productos WHERE id_producto = ? AND activo = 1");
+                    $stmt_p = $pdo->prepare("SELECT nombre, precio, stock FROM productos WHERE id_producto = ? AND activo = 1 FOR UPDATE");
                     $stmt_p->execute([$id_prod]);
                     $prod_info = $stmt_p->fetch();
 
                     if (!$prod_info) {
-                        throw new Exception("Uno de los productos seleccionados no existe o está inactivo.");
+                        throw new Exception('Uno de los productos seleccionados no existe o está inactivo.');
                     }
 
-                    $stock_actual = intval($prod_info['stock']);
+                    $stock_actual = (int)$prod_info['stock'];
                     if ($cantidad > $stock_actual) {
                         throw new Exception("Stock insuficiente para '{$prod_info['nombre']}'. Disponible: {$stock_actual}, solicitado: {$cantidad}.");
                     }
 
-                    $precio_unitario = floatval($prod_info['precio']);
-                    $subtotal_item = $precio_unitario * $cantidad;
-                    $subtotal_acumulado += $subtotal_item;
+                    $precio_unitario = (float)$prod_info['precio'];
+                    $subtotal_item = round($precio_unitario * $cantidad, 2);
+                    $subtotal_acumulado = round($subtotal_acumulado + $subtotal_item, 2);
+                    $unidades_totales += $cantidad;
 
                     $items_a_insertar[] = [
                         'id_producto' => $id_prod,
+                        'nombre' => (string)$prod_info['nombre'],
                         'cantidad' => $cantidad,
                         'precio_unitario' => $precio_unitario,
                         'subtotal' => $subtotal_item
@@ -67,20 +90,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
             }
 
             if (empty($items_a_insertar)) {
-                throw new Exception("Las cantidades seleccionadas no son válidas.");
+                throw new Exception('Las cantidades seleccionadas no son válidas.');
             }
 
-            $iva = $subtotal_acumulado * 0.13;
-            $total = $subtotal_acumulado + $iva;
+            // Regla de descuento por volumen: 5% si subtotal >= $25.00 o unidades totales >= 10
+            $aplica_descuento = ($subtotal_acumulado >= 25.00) || ($unidades_totales >= 10);
+            $descuento = $aplica_descuento ? round($subtotal_acumulado * 0.05, 2) : 0.00;
+            $base_imponible = round(max(0.0, $subtotal_acumulado - $descuento), 2);
+            $iva = round($base_imponible * 0.13, 2);
+            $total = round($base_imponible + $iva, 2);
 
-            // Insertar cabecera de cotización / compra
-            $stmt_cot = $pdo->prepare("INSERT INTO cotizaciones (cliente, subtotal, iva, total) VALUES (?, ?, ?, ?)");
-            $stmt_cot->execute([$cliente, $subtotal_acumulado, $iva, $total]);
-            $id_cotizacion = $pdo->lastInsertId();
+            $contactoVal = $id_contacto > 0 ? $id_contacto : null;
 
-            // Insertar detalle y descontar stock
-            $stmt_det = $pdo->prepare("INSERT INTO detalle_cotizacion (id_cotizacion, id_producto, cantidad, precio_unitario, subtotal) VALUES (?, ?, ?, ?, ?)");
+            $stmt_cot = $pdo->prepare("INSERT INTO cotizaciones (id_contacto, cliente, subtotal, descuento, iva, total)
+                                     VALUES (?, ?, ?, ?, ?, ?)");
+            $stmt_cot->execute([$contactoVal, $cliente, $subtotal_acumulado, $descuento, $iva, $total]);
+            $id_cotizacion = (int)$pdo->lastInsertId();
+
+            $stmt_det = $pdo->prepare("INSERT INTO detalle_cotizacion (id_cotizacion, id_producto, cantidad, precio_unitario, subtotal)
+                                     VALUES (?, ?, ?, ?, ?)");
             $stmt_stock = $pdo->prepare("UPDATE productos SET stock = stock - ? WHERE id_producto = ? AND stock >= ?");
+            $stmt_mov = $pdo->prepare("INSERT INTO movimientos_inventario (id_producto, id_usuario, tipo, cantidad, motivo)
+                                    VALUES (?, ?, 'salida', ?, ?)");
+
+            $id_usuario = (int)$_SESSION['id_usuario'];
+            $motivo_venta = "Venta / Cotización #{$id_cotizacion} - Cliente: {$cliente}";
 
             foreach ($items_a_insertar as $item) {
                 $stmt_det->execute([
@@ -98,22 +132,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
                 ]);
 
                 if ($stmt_stock->rowCount() === 0) {
-                    throw new Exception("No se pudo actualizar el stock de un producto durante la operación.");
+                    throw new Exception("No se pudo actualizar el stock de '{$item['nombre']}'.");
                 }
+
+                $stmt_mov->execute([
+                    $item['id_producto'],
+                    $id_usuario,
+                    $item['cantidad'],
+                    $motivo_venta
+                ]);
             }
 
             $pdo->commit();
 
+            // Refrescar productos para mostrar stock actualizado
             $stmt_prod->execute();
             $productos = $stmt_prod->fetchAll();
 
-            $mensaje = "¡Operación guardada con el ID #$id_cotizacion! Stock actualizado y total con IVA (13%): $" . number_format($total, 2);
-
-        } catch (Exception $e) {
+            $mensaje = "Operación #{$id_cotizacion} guardada. Descuento: $" . number_format($descuento, 2) .
+                       " | IVA (13%): $" . number_format($iva, 2) .
+                       " | Total: $" . number_format($total, 2);
+        } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
-            $error = "Error al procesar la cotización: " . $e->getMessage();
+            $error = $e->getMessage();
         }
     }
 }
@@ -122,41 +165,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Cotizador de Ventas</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css">
 </head>
 <body class="bg-light">
-    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
-        <div class="container">
-            <a class="navbar-brand" href="index.php"><i class="bi bi-shop"></i> Sistema de Tienda</a>
-            <div class="navbar-nav ms-auto align-items-center">
-                <a class="nav-link" href="index.php">Catálogo</a>
-                <a class="nav-link active" href="cotizador.php">Cotizador</a>
-                <a class="nav-link" href="historial_cotizaciones.php">Historial</a>
-                <?php if (isset($_SESSION['rol']) && $_SESSION['rol'] === 'admin'): ?>
-                    <a class="nav-link" href="reporte_metricas.php">Reportes</a>
-                <?php endif; ?>
-                <span class="navbar-text text-light ms-3 me-2">Hola, <?= htmlspecialchars($_SESSION['nombre'] ?? '') ?></span>
-                <a class="btn btn-outline-light btn-sm" href="logout.php"><i class="bi bi-box-arrow-right"></i> Salir</a>
-            </div>
-        </div>
-    </nav>
+    <?php include 'includes/navbar.php'; ?>
 
     <div class="container my-4">
         <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
             <div>
                 <h2 class="mb-0">Cotizador de Ventas</h2>
-                <p class="text-muted mb-0">Carga rápida por código o nombre · Descuento de stock · IVA 13%</p>
+                <p class="text-muted mb-0">Carga rápida · Descuento por volumen (5% desde $25 o 10+ und.) · IVA 13%</p>
             </div>
             <a href="historial_cotizaciones.php" class="btn btn-outline-dark btn-sm">
                 <i class="bi bi-clock-history"></i> Ver Historial
             </a>
         </div>
 
-        <?php if ($mensaje): ?>
+        <?php if ($mensaje !== ''): ?>
             <div class="alert alert-success d-flex justify-content-between align-items-center mt-3">
-                <div><?= htmlspecialchars($mensaje) ?></div>
+                <div><?= e($mensaje) ?></div>
                 <?php if (!empty($id_cotizacion)): ?>
                     <a href="factura.php?id=<?= (int)$id_cotizacion ?>" target="_blank" class="btn btn-dark btn-sm ms-3">
                         <i class="bi bi-printer"></i> Ver / Imprimir Factura
@@ -164,20 +194,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
                 <?php endif; ?>
             </div>
         <?php endif; ?>
-        <?php if ($error): ?>
-            <div class="alert alert-danger mt-3"><?= htmlspecialchars($error) ?></div>
+
+        <?php if ($error !== ''): ?>
+            <div class="alert alert-danger mt-3"><?= e($error) ?></div>
         <?php endif; ?>
 
         <div id="alerta-rapida" class="alert alert-warning d-none mt-3 mb-0"></div>
 
         <form method="POST" id="form-cotizacion" class="card shadow-sm p-4 mt-3">
-            <div class="mb-3">
-                <label class="form-label fw-bold">Nombre del Cliente</label>
-                <input type="text" name="cliente" class="form-control" required placeholder="Ej. Juan Pérez">
+            <?= csrf_campo() ?>
+
+            <div class="row g-3">
+                <div class="col-md-5">
+                    <label class="form-label fw-bold">Cliente registrado (opcional)</label>
+                    <select name="id_contacto" id="select-cliente" class="form-select">
+                        <option value="0">-- Cliente ocasional / escribir manual --</option>
+                        <?php foreach ($clientes as $cli): ?>
+                            <option value="<?= (int)$cli['id_contacto'] ?>" data-nombre="<?= e($cli['nombre']) ?>">
+                                <?= e($cli['nombre']) ?><?= !empty($cli['telefono']) ? ' (' . e($cli['telefono']) . ')' : '' ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+                <div class="col-md-7">
+                    <label class="form-label fw-bold">Nombre del Cliente *</label>
+                    <input type="text" name="cliente" id="input-cliente" class="form-control" required placeholder="Ej. Juan Pérez">
+                </div>
             </div>
 
             <!-- Barra de carga rápida -->
-            <div class="border rounded bg-light p-3 mt-3">
+            <div class="border rounded bg-light p-3 mt-4">
                 <label class="form-label fw-bold mb-2">Agregar producto rápido</label>
                 <div class="row g-2 align-items-end">
                     <div class="col-sm-3 col-md-2">
@@ -190,8 +236,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
                         <datalist id="lista-productos">
                             <?php foreach ($productos as $p): ?>
                                 <?php if ((int)$p['stock'] > 0): ?>
-                                    <option value="<?= htmlspecialchars($p['codigo']) ?>" label="<?= htmlspecialchars($p['nombre'] . ' — $' . number_format($p['precio'], 2) . ' (Stock: ' . (int)$p['stock'] . ')') ?>"></option>
-                                    <option value="<?= htmlspecialchars($p['nombre']) ?>" label="<?= htmlspecialchars($p['codigo'] . ' — $' . number_format($p['precio'], 2) . ' (Stock: ' . (int)$p['stock'] . ')') ?>"></option>
+                                    <option value="<?= e($p['codigo']) ?>" label="<?= e($p['nombre'] . ' — $' . number_format((float)$p['precio'], 2) . ' (Stock: ' . (int)$p['stock'] . ')') ?>"></option>
+                                    <option value="<?= e($p['nombre']) ?>" label="<?= e($p['codigo'] . ' — $' . number_format((float)$p['precio'], 2) . ' (Stock: ' . (int)$p['stock'] . ')') ?>"></option>
                                 <?php endif; ?>
                             <?php endforeach; ?>
                         </datalist>
@@ -230,11 +276,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
 
             <!-- Resumen en tiempo real -->
             <div class="row justify-content-end mt-2">
-                <div class="col-md-5 col-lg-4">
+                <div class="col-md-6 col-lg-5">
                     <table class="table table-sm mb-0">
                         <tr>
                             <th>Subtotal:</th>
                             <td class="text-end" id="res-subtotal">$0.00</td>
+                        </tr>
+                        <tr>
+                            <th>Descuento volumen (5%):</th>
+                            <td class="text-end text-success" id="res-descuento">-$0.00</td>
                         </tr>
                         <tr>
                             <th>IVA (13%):</th>
@@ -245,6 +295,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
                             <td class="text-end fw-bold" id="res-total">$0.00</td>
                         </tr>
                     </table>
+                    <small class="text-muted d-block mt-1">
+                        * Aplica 5% de descuento si el subtotal es &ge; $25.00 o el total de unidades es &ge; 10.
+                    </small>
                 </div>
             </div>
 
@@ -254,6 +307,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
         </form>
     </div>
 
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <script>
         const catalogo = <?= json_encode(array_map(function ($p) {
             return [
@@ -266,12 +320,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
             ];
         }, $productos), JSON_UNESCAPED_UNICODE) ?>;
 
+        const selectCliente = document.getElementById('select-cliente');
+        const inputCliente = document.getElementById('input-cliente');
         const inputCantidad = document.getElementById('rapida-cantidad');
         const inputProducto = document.getElementById('rapida-producto');
         const btnAgregar = document.getElementById('btn-agregar-rapido');
         const cuerpoDetalle = document.getElementById('cuerpo-detalle');
         const alertaRapida = document.getElementById('alerta-rapida');
         const formCotizacion = document.getElementById('form-cotizacion');
+
+        selectCliente.addEventListener('change', function () {
+            const opt = this.options[this.selectedIndex];
+            if (opt && opt.dataset.nombre) {
+                inputCliente.value = opt.dataset.nombre;
+            }
+        });
 
         function mostrarAlerta(msg) {
             alertaRapida.textContent = msg;
@@ -287,13 +350,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
             const q = texto.trim().toLowerCase();
             if (!q) return null;
 
-            // 1. Coincidencia exacta por código o nombre
             let exacto = catalogo.find(p =>
                 p.codigo.toLowerCase() === q || p.nombre.toLowerCase() === q
             );
             if (exacto) return exacto;
 
-            // 2. Coincidencia parcial por código o nombre
             return catalogo.find(p =>
                 p.codigo.toLowerCase().includes(q) || p.nombre.toLowerCase().includes(q)
             ) || null;
@@ -301,19 +362,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['procesar_cotizacion']
 
         function recalcularTotales() {
             let subtotal = 0;
+            let unidades = 0;
+
             cuerpoDetalle.querySelectorAll('tr[data-id]').forEach(fila => {
                 const precio = parseFloat(fila.dataset.precio);
                 const inputCant = fila.querySelector('input[type="number"]');
                 const cant = Math.max(0, parseInt(inputCant.value || '0', 10));
                 const subFila = precio * cant;
                 subtotal += subFila;
+                unidades += cant;
                 fila.querySelector('.celda-subtotal').textContent = '$' + subFila.toFixed(2);
             });
 
-            const iva = subtotal * 0.13;
-            const total = subtotal + iva;
+            const aplicaDesc = (subtotal >= 25.00) || (unidades >= 10);
+            const descuento = aplicaDesc ? subtotal * 0.05 : 0.0;
+            const baseImponible = Math.max(0, subtotal - descuento);
+            const iva = baseImponible * 0.13;
+            const total = baseImponible + iva;
 
             document.getElementById('res-subtotal').textContent = '$' + subtotal.toFixed(2);
+            document.getElementById('res-descuento').textContent = '-$' + descuento.toFixed(2);
             document.getElementById('res-iva').textContent = '$' + iva.toFixed(2);
             document.getElementById('res-total').textContent = '$' + total.toFixed(2);
         }
