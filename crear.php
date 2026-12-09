@@ -1,50 +1,52 @@
 <?php
-
-session_start();
-// Si el usuario no es admin, lo expulsamos al catálogo o al cotizador
-if (!isset($_SESSION['rol']) || $_SESSION['rol'] !== 'admin') {
-    header('Location: index.php');
-    exit;
-}
-if (!isset($_SESSION['id_usuario'])) {
-    header('Location: login.php');
-    exit;
-}
+require_once 'includes/seguridad.php';
+exigir_admin();
 require_once 'config/conexion.php';
 
-$id = $_GET['id'] ?? null;
-if (!$id) {
-    header('Location: index.php');
-    exit;
+$error = '';
+$categorias = [];
+
+try {
+    $categorias = $pdo->query("SELECT id_categoria, nombre FROM categorias ORDER BY nombre ASC")->fetchAll();
+} catch (Throwable $e) {
+    $error = 'No se pudieron cargar las categorías.';
 }
 
-$stmt = $pdo->prepare("SELECT * FROM productos WHERE id_producto = ?");
-$stmt->execute([$id]);
-$producto = $stmt->fetch();
-
-if (!$producto) {
-    header('Location: index.php');
-    exit;
-}
-
-$categorias = $pdo->query("SELECT * FROM categorias")->fetchAll();
-$mensaje = '';
+$codigo = trim($_POST['codigo'] ?? '');
+$nombre = trim($_POST['nombre'] ?? '');
+$id_categoria = (int)($_POST['id_categoria'] ?? 0);
+$precio = (float)($_POST['precio'] ?? 0);
+$stock = (int)($_POST['stock'] ?? 0);
+$stock_minimo = (int)($_POST['stock_minimo'] ?? 5);
+$activo = isset($_POST['activo']) ? 1 : 0;
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $codigo = trim($_POST['codigo']);
-    $nombre = trim($_POST['nombre']);
-    $id_categoria = $_POST['id_categoria'];
-    $precio = floatval($_POST['precio']);
-    $stock = intval($_POST['stock']);
-    $activo = isset($_POST['activo']) ? 1 : 0;
+    verificar_csrf();
 
-    if (!empty($codigo) && !empty($nombre) && $precio > 0) {
-        $stmt = $pdo->prepare("UPDATE productos SET codigo = ?, nombre = ?, id_categoria = ?, precio = ?, stock = ?, activo = ? WHERE id_producto = ?");
-        $stmt->execute([$codigo, $nombre, $id_categoria, $precio, $stock, $activo, $id]);
-        header('Location: index.php');
-        exit;
+    if ($codigo === '' || $nombre === '') {
+        $error = 'El código y el nombre del producto son obligatorios.';
+    } elseif ($precio < 0) {
+        $error = 'El precio no puede ser negativo.';
+    } elseif ($stock < 0 || $stock_minimo < 0) {
+        $error = 'El stock y el stock mínimo no pueden ser negativos.';
     } else {
-        $mensaje = "Complete los campos requeridos.";
+        try {
+            $catVal = $id_categoria > 0 ? $id_categoria : null;
+            $stmt = $pdo->prepare("INSERT INTO productos (codigo, nombre, id_categoria, precio, stock, stock_minimo, activo)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?)");
+            $stmt->execute([$codigo, $nombre, $catVal, $precio, $stock, $stock_minimo, $activo]);
+
+            header('Location: index.php');
+            exit;
+        } catch (PDOException $e) {
+            if ($e->getCode() === '23000') {
+                $error = 'Ya existe un producto registrado con ese código.';
+            } else {
+                $error = 'No se pudo guardar el producto.';
+            }
+        } catch (Throwable $e) {
+            $error = 'Ocurrió un error al registrar el producto.';
+        }
     }
 }
 ?>
@@ -52,53 +54,76 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 <html lang="es">
 <head>
     <meta charset="UTF-8">
-    <title>Editar Producto</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nuevo Producto</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css">
 </head>
 <body class="bg-light">
-    <div class="container my-5" style="max-width: 600px;">
-        <div class="card shadow">
-            <div class="card-body">
-                <h3 class="mb-4">Editar Producto</h3>
-                <?php if ($mensaje): ?>
-                    <div class="alert alert-danger"><?= $mensaje ?></div>
-                <?php endif; ?>
-                <form method="POST">
-                    <div class="mb-3">
-                        <label class="form-label">Código</label>
-                        <input type="text" name="codigo" class="form-control" value="<?= htmlspecialchars($producto['codigo']) ?>" required>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">Nombre del Producto</label>
-                        <input type="text" name="nombre" class="form-control" value="<?= htmlspecialchars($producto['nombre']) ?>" required>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">Categoría</label>
-                        <select name="id_categoria" class="form-select">
-                            <?php foreach ($categorias as $c): ?>
-                                <option value="<?= $c['id_categoria'] ?>" <?= $c['id_categoria'] == $producto['id_categoria'] ? 'selected' : '' ?>>
-                                    <?= htmlspecialchars($c['nombre']) ?>
-                                </option>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">Precio ($)</label>
-                        <input type="number" step="0.01" name="precio" class="form-control" value="<?= $producto['precio'] ?>" required>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">Stock</label>
-                        <input type="number" name="stock" class="form-control" value="<?= $producto['stock'] ?>" required>
-                    </div>
-                    <div class="mb-3 form-check">
-                        <input type="checkbox" name="activo" class="form-check-input" id="activo" <?= $producto['activo'] ? 'checked' : '' ?>>
-                        <label class="form-check-label" for="activo">Producto Activo</label>
-                    </div>
-                    <button type="submit" class="btn btn-warning">Actualizar Producto</button>
-                    <a href="index.php" class="btn btn-secondary">Cancelar</a>
-                </form>
-            </div>
+    <?php include 'includes/navbar.php'; ?>
+
+    <div class="container my-4" style="max-width: 720px;">
+        <div class="d-flex justify-content-between align-items-center mb-3">
+            <h2 class="mb-0">Nuevo Producto</h2>
+            <a href="index.php" class="btn btn-outline-secondary btn-sm">
+                <i class="bi bi-arrow-left"></i> Volver al catálogo
+            </a>
         </div>
+
+        <?php if ($error !== ''): ?>
+            <div class="alert alert-danger"><?= e($error) ?></div>
+        <?php endif; ?>
+
+        <form method="POST" class="card shadow-sm p-4">
+            <?= csrf_campo() ?>
+
+            <div class="row g-3">
+                <div class="col-md-4">
+                    <label class="form-label fw-bold">Código</label>
+                    <input type="text" name="codigo" class="form-control" required value="<?= e($codigo) ?>" placeholder="Ej. BEB-005">
+                </div>
+                <div class="col-md-8">
+                    <label class="form-label fw-bold">Nombre del producto</label>
+                    <input type="text" name="nombre" class="form-control" required value="<?= e($nombre) ?>" placeholder="Ej. Soda de Naranja 2L">
+                </div>
+                <div class="col-md-6">
+                    <label class="form-label fw-bold">Categoría</label>
+                    <select name="id_categoria" class="form-select">
+                        <option value="0">Sin categoría</option>
+                        <?php foreach ($categorias as $cat): ?>
+                            <option value="<?= (int)$cat['id_categoria'] ?>" <?= $id_categoria === (int)$cat['id_categoria'] ? 'selected' : '' ?>>
+                                <?= e($cat['nombre']) ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+                <div class="col-md-6">
+                    <label class="form-label fw-bold">Precio unitario ($)</label>
+                    <input type="number" step="0.01" min="0" name="precio" class="form-control" required value="<?= e((string)$precio) ?>">
+                </div>
+                <div class="col-md-6">
+                    <label class="form-label fw-bold">Stock inicial</label>
+                    <input type="number" min="0" name="stock" class="form-control" required value="<?= (int)$stock ?>">
+                </div>
+                <div class="col-md-6">
+                    <label class="form-label fw-bold">Stock mínimo (alerta)</label>
+                    <input type="number" min="0" name="stock_minimo" class="form-control" required value="<?= (int)$stock_minimo ?>">
+                </div>
+                <div class="col-12">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="activo" id="activo" <?= $activo === 1 ? 'checked' : '' ?>>
+                        <label class="form-check-label" for="activo">Producto activo en el catálogo</label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mt-4 d-flex justify-content-end gap-2">
+                <a href="index.php" class="btn btn-secondary">Cancelar</a>
+                <button type="submit" class="btn btn-success"><i class="bi bi-save"></i> Guardar Producto</button>
+            </div>
+        </form>
     </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 </body>
 </html>
